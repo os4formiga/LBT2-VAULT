@@ -1,4 +1,4 @@
-import json, re, sys, html as H, urllib.parse, urllib.request
+import json, re, sys, collections, html as H, urllib.parse, urllib.request
 from concurrent.futures import ThreadPoolExecutor
 API = "https://lumber-tycoon-2.fandom.com/api.php"
 WIKI = "https://lumber-tycoon-2.fandom.com/wiki/"
@@ -7,6 +7,11 @@ a = page.index("const items=")
 line = page[a:page.index("\n", a)]
 names = sorted({i["name"] for i in json.loads(line[len("const items="):].rstrip(";"))})
 HEAD = {"User-Agent": "LT2VaultDescriptions/1.0 (fan project; GitHub Actions)"}
+
+def api(**p):
+    p["format"] = "json"
+    req = urllib.request.Request(API + "?" + urllib.parse.urlencode(p), headers=HEAD)
+    return json.load(urllib.request.urlopen(req, timeout=10))
 
 def short(t, n=3):
     t = re.sub(r"\s+", " ", t).strip()
@@ -17,51 +22,70 @@ def lead(h):
     for p in re.findall(r"(?is)<p\b[^>]*>(.*?)</p>", h):
         t = H.unescape(re.sub(r"(?s)<[^>]+>", "", p))
         t = re.sub(r"\s+", " ", t).strip()
-        if len(t) > 40:
+        if len(t) > 25:
             return t
     return ""
 
+def fetch(title):
+    d = api(action="parse", page=title, prop="text", section=0, redirects=1, disableeditsection=1)
+    if "error" in d:
+        return None, "api:" + d["error"].get("code", "?")
+    txt = lead(d["parse"]["text"]["*"])
+    if not txt:
+        return None, "no-paragraph"
+    return {"text": short(txt), "url": WIKI + urllib.parse.quote(d["parse"]["title"].replace(" ", "_"))}, "ok"
+
+def find_title(name):
+    d = api(action="opensearch", search=name, limit=5, namespace=0)
+    for t in d[1]:
+        if t.lower() == name.lower():
+            return t
+    return None
+
 cache = {}
 def get(name):
-    title = re.sub(r"\s*\(Boxed\)\s*$", "", name)
+    title = re.sub(r"(?i)\s*\(boxed\)\s*$", "", name).strip()
     if title in cache:
         return cache[title]
-    q = urllib.parse.urlencode({"action": "parse", "page": title, "prop": "text",
-        "section": 0, "redirects": 1, "disableeditsection": 1, "format": "json"})
-    req = urllib.request.Request(API + "?" + q, headers=HEAD)
-    d = json.load(urllib.request.urlopen(req, timeout=10))
-    res = None
-    if "error" not in d:
-        txt = lead(d["parse"]["text"]["*"])
-        if txt:
-            res = {"text": short(txt), "url": WIKI + urllib.parse.quote(d["parse"]["title"].replace(" ", "_"))}
-    cache[title] = res
-    return res
+    res, why = fetch(title)
+    if not res and why.startswith("api:"):
+        alt = find_title(title)
+        if alt and alt != title:
+            res, why = fetch(alt)
+        elif not alt:
+            why = "not-found"
+    cache[title] = (res, why)
+    return cache[title]
 
 try:
     print("Test:", names[0], "->", get(names[0]), flush=True)
 except Exception as e:
     sys.exit("Wiki unreachable from this server: " + repr(e)[:300])
 
-out = {}
-errs = 0
+out, reasons = {}, {}
 def job(n):
-    global errs
     try:
-        return n, get(n)
-    except Exception:
-        errs += 1
-        return n, None
+        r, why = get(n)
+    except Exception as e:
+        r, why = None, "error:" + type(e).__name__
+    return n, r, why
 
 with ThreadPoolExecutor(4) as ex:
-    for i, (n, r) in enumerate(ex.map(job, names), 1):
+    for i, (n, r, why) in enumerate(ex.map(job, names), 1):
         if r:
             out[n] = r
-        if i % 40 == 0 or i == len(names):
-            print(i, "/", len(names), "found:", len(out), "errors:", errs, flush=True)
+        else:
+            reasons[n] = why
+        if i % 60 == 0 or i == len(names):
+            print(i, "/", len(names), "found:", len(out), flush=True)
 
-missing = [n for n in names if n not in out]
-print("MISSING (%d):" % len(missing), " | ".join(missing[:60]))
+print("WHY:", dict(collections.Counter(reasons.values())))
+shown = set()
+for n, w in reasons.items():
+    k = re.sub(r"(?i)\s*\(boxed\)\s*$", "", n)
+    if k not in shown and len(shown) < 25:
+        shown.add(k)
+        print("  ", k, "=>", w)
 json.dump(out, open("descriptions.json", "w", encoding="utf-8"), ensure_ascii=False)
 page = re.sub(r"/\*D\*/.*?/\*D\*/", lambda m: "/*D*/" + json.dumps(out, ensure_ascii=False) + "/*D*/", page, count=1, flags=re.S)
 open("index.html", "w", encoding="utf-8").write(page)
