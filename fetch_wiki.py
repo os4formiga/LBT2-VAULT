@@ -7,6 +7,7 @@ a = page.index("const items=")
 line = page[a:page.index("\n", a)]
 names = sorted({i["name"] for i in json.loads(line[len("const items="):].rstrip(";"))})
 HEAD = {"User-Agent": "LT2VaultDescriptions/1.0 (fan project; GitHub Actions)"}
+dbg = []
 
 def api(**p):
     p["format"] = "json"
@@ -18,12 +19,15 @@ def short(t, n=3):
     return " ".join(re.split(r"(?<=[.!?])\s+", t)[:n])
 
 def lead(h):
-    h = re.sub(r"(?is)<(aside|table|style|script|sup)\b.*?</\1>", "", h)
+    h = re.sub(r"(?is)<(aside|table|style|script|sup|figure)\b.*?</\1>", "", h)
     for p in re.findall(r"(?is)<p\b[^>]*>(.*?)</p>", h):
-        t = H.unescape(re.sub(r"(?s)<[^>]+>", "", p))
-        t = re.sub(r"\s+", " ", t).strip()
+        t = re.sub(r"\s+", " ", H.unescape(re.sub(r"(?s)<[^>]+>", "", p))).strip()
         if len(t) > 25:
             return t
+    for ln in H.unescape(re.sub(r"(?s)<[^>]+>", "\n", h)).split("\n"):
+        ln = re.sub(r"\s+", " ", ln).strip()
+        if len(ln) > 25:
+            return ln
     return ""
 
 def fetch(title):
@@ -32,6 +36,12 @@ def fetch(title):
         return None, "api:" + d["error"].get("code", "?")
     txt = lead(d["parse"]["text"]["*"])
     if not txt:
+        d2 = api(action="parse", page=title, prop="text", redirects=1, disableeditsection=1)
+        if "parse" in d2:
+            txt = lead(d2["parse"]["text"]["*"])
+    if not txt:
+        if len(dbg) < 2:
+            dbg.append((title, d["parse"]["text"]["*"][:400]))
         return None, "no-paragraph"
     return {"text": short(txt), "url": WIKI + urllib.parse.quote(d["parse"]["title"].replace(" ", "_"))}, "ok"
 
@@ -80,12 +90,8 @@ with ThreadPoolExecutor(4) as ex:
             print(i, "/", len(names), "found:", len(out), flush=True)
 
 print("WHY:", dict(collections.Counter(reasons.values())))
-shown = set()
-for n, w in reasons.items():
-    k = re.sub(r"(?i)\s*\(boxed\)\s*$", "", n)
-    if k not in shown and len(shown) < 25:
-        shown.add(k)
-        print("  ", k, "=>", w)
+for t, raw in dbg:
+    print("RAW", t, "=>", raw.replace("\n", " ")[:400])
 json.dump(out, open("descriptions.json", "w", encoding="utf-8"), ensure_ascii=False)
 page = re.sub(r"/\*D\*/.*?/\*D\*/", lambda m: "/*D*/" + json.dumps(out, ensure_ascii=False) + "/*D*/", page, count=1, flags=re.S)
 open("index.html", "w", encoding="utf-8").write(page)
